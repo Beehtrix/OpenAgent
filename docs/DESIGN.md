@@ -107,6 +107,17 @@ children; `**/*.py` matches root and nested paths. Unified patches validate ever
 hunk before atomic publication and preserve CRLF/LF endings. File moves refuse
 existing destinations and use exclusive copies where hard links are unsupported.
 
+GrepSearchTool keeps literal matching as the default and optionally compiles
+regex queries with the `regex` engine in its `re`-compatible VERSION0 mode.
+Every regex match uses the remaining portion of a 50 ms per-file budget, so
+pathological backtracking cannot bypass the deadline. A file that times out is
+discarded as a unit and reported as skipped. Include/exclude globs use
+workspace-relative paths and are evaluated before file reads. The walk prunes
+directories excluded by patterns ending in `/**` and directories that cannot
+contain an include-glob match before they consume scan budget.
+Result limits are 1–5000 lines (default 500); traversal, result, line, and UTF-8 byte truncation are
+reported with `ToolResult.metadata.truncated` and text notices.
+
 WebFetchTool validates and pins public HTTP(S) addresses, rejects unsafe redirects,
 and limits both encoded and decoded bodies to 2 MB. gzip, deflate and Brotli
 responses use bounded streaming decompression. Shell tools still run with the
