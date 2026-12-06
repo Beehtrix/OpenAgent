@@ -18,15 +18,20 @@ from dataclasses import dataclass
 from functools import cache
 from itertools import islice
 from pathlib import Path
+from time import monotonic
 from typing import Any
 
+import regex as regex_engine
+
 from openagent.core.types import ToolParam
-from openagent.tools.base import DangerLevel, Tool, ToolResult
+from openagent.tools.base import DangerLevel, Tool, ToolResult, bounded_output
 
 MAX_FILE_BYTES = 2 * 1024 * 1024
 MAX_SCAN_ITEMS = 10000
 MAX_OUTPUT_CHARS = 100000
 MAX_READ_LINES = 2000
+MAX_GREP_RESULTS = 5000
+GREP_REGEX_FILE_TIMEOUT = 0.05
 DEFAULT_IGNORES = {".git", ".venv", "venv", "node_modules", "__pycache__", ".mypy_cache", ".pytest_cache", ".ruff_cache", "dist", "build", ".tox"}
 
 
@@ -51,11 +56,21 @@ class _ScanStatus:
         return notice + "\n".join(matches)[: MAX_OUTPUT_CHARS - len(notice)]
 
 
-def _walk(root: Path, workspace: Path, status: _ScanStatus | None = None) -> Iterator[Path]:
+def _walk(
+    root: Path, workspace: Path, status: _ScanStatus | None = None,
+    *, exclude_subtrees: list[str] | None = None,
+) -> Iterator[Path]:
     """Bound traversal and prune dependency directories and symlinks before descent."""
+    subtrees = exclude_subtrees or []
+    if any(_glob_matches(root.relative_to(workspace).as_posix(), p) for p in subtrees):
+        return
     count = 0
     for directory, dirs, files in os.walk(root, followlinks=False):
-        dirs[:] = sorted(d for d in dirs if d not in DEFAULT_IGNORES and not (Path(directory) / d).is_symlink())
+        dirs[:] = sorted(
+            d for d in dirs if d not in DEFAULT_IGNORES and not (Path(directory) / d).is_symlink()
+            and not any(_glob_matches((Path(directory) / d).relative_to(workspace).as_posix(), p)
+                        for p in subtrees)
+        )
         for name in sorted(dirs + files):
             item = Path(directory) / name
             if item.is_symlink() or not item.resolve().is_relative_to(workspace):
@@ -571,7 +586,7 @@ class GrepSearchTool(BaseFSTool):
     """Tool to search file content matching a query string."""
 
     name = "grep_search"
-    description = "Search for a string pattern across files within the workspace."
+    description = "Search workspace files using literal text or a bounded regex, with optional file globs."
     danger: DangerLevel = "none"
 
     def __init__(self, workspace_root: Path | str) -> None:
@@ -597,6 +612,14 @@ class GrepSearchTool(BaseFSTool):
                 required=False,
                 default=True,
             ),
+            ToolParam("regex", "boolean", "Interpret query as a regex (50 ms budget per file)",
+                      required=False, default=False),
+            ToolParam("include", "array", "File globs relative to workspace root; empty means all files",
+                      required=False, items={"type": "string"}),
+            ToolParam("exclude", "array", "File globs to exclude, relative to workspace root",
+                      required=False, items={"type": "string"}),
+            ToolParam("max_results", "integer", "Maximum matching lines (1-5000, default 500)",
+                      required=False, default=500),
         ]
 
     async def execute(self, **kwargs: Any) -> ToolResult:
@@ -606,6 +629,27 @@ class GrepSearchTool(BaseFSTool):
             return ToolResult(call_id=call_id, output="Query must not be empty.", is_error=True)
         path = str(kwargs.get("path", "."))
         case_sensitive = bool(kwargs.get("case_sensitive", True))
+        use_regex = kwargs.get("regex", False)
+        max_results = kwargs.get("max_results", 500)
+        filters: dict[str, list[str]] = {}
+        try:
+            if type(use_regex) is not bool:
+                raise ValueError("regex must be a boolean")
+            if type(max_results) is not int or not 1 <= max_results <= MAX_GREP_RESULTS:
+                raise ValueError(f"max_results must be an integer between 1 and {MAX_GREP_RESULTS}")
+            for key in ("include", "exclude"):
+                patterns = kwargs.get(key, [])
+                if not isinstance(patterns, list) or any(not isinstance(p, str) or not p for p in patterns):
+                    raise ValueError(f"{key} must be an array of nonempty file globs")
+                patterns = [p.replace("\\", "/") for p in patterns]
+                if any(Path(p).is_absolute() or ".." in Path(p).parts for p in patterns):
+                    raise ValueError(f"{key} globs must be relative to the workspace root")
+                filters[key] = patterns
+            pattern = (regex_engine.compile(
+                query, regex_engine.VERSION0 | (0 if case_sensitive else regex_engine.IGNORECASE),
+            ) if use_regex else None)
+        except (ValueError, regex_engine.error) as exc:
+            return ToolResult(call_id=call_id, output=f"Invalid search options or regex: {exc}", is_error=True)
 
         try:
             target = self._resolve(path)
@@ -620,8 +664,13 @@ class GrepSearchTool(BaseFSTool):
             )
 
         matches: list[str] = []
+        timeouts: list[str] = []
+        result_limit = False
+        truncated_lines = False
         scan = _ScanStatus()
-        target_files = _walk(target, self.workspace_root, scan) if target.is_dir() else [target]
+        subtrees = [p for p in filters["exclude"] if p == "**" or p.endswith("/**")]
+        target_files = (_walk(target, self.workspace_root, scan, exclude_subtrees=subtrees)
+                        if target.is_dir() else [target])
 
         query_cmp = query if case_sensitive else query.lower()
 
@@ -630,6 +679,11 @@ class GrepSearchTool(BaseFSTool):
                 continue
             try:
                 if not f.resolve().is_relative_to(self.workspace_root):
+                    continue
+                rel = f.relative_to(self.workspace_root).as_posix()
+                if filters["include"] and not any(_glob_matches(rel, p) for p in filters["include"]):
+                    continue
+                if any(_glob_matches(rel, p) for p in filters["exclude"]):
                     continue
             except Exception:
                 continue
@@ -643,21 +697,52 @@ class GrepSearchTool(BaseFSTool):
             except Exception:
                 continue
 
-            for idx, line in enumerate(content.splitlines(), start=1):
-                cmp_line = line if case_sensitive else line.lower()
-                if query_cmp in cmp_line:
-                    try:
-                        rel = f.relative_to(self.workspace_root)
-                    except ValueError:
-                        rel = f
-                    matches.append(f"{rel}:{idx}: {line[:2000]}")
-                    if len(matches) >= 500:
-                        matches.append("... (truncated at 500 matches)")
-                        break
-            if len(matches) >= 500:
+            file_matches: list[str] = []
+            file_truncated = False
+            remaining = max_results - len(matches)
+            deadline = monotonic() + GREP_REGEX_FILE_TIMEOUT
+            try:
+                for idx, line in enumerate(content.splitlines(), start=1):
+                    if pattern is not None:
+                        budget = deadline - monotonic()
+                        if budget <= 0:
+                            raise TimeoutError
+                        matched = pattern.search(line, timeout=budget) is not None
+                    else:
+                        matched = query_cmp in (line if case_sensitive else line.lower())
+                    if matched:
+                        excerpt = line[:2000]
+                        if len(line) > 2000:
+                            excerpt += " ... [line truncated]"
+                            file_truncated = True
+                        file_matches.append(f"{rel}:{idx}: {excerpt}")
+                        if len(file_matches) > remaining:
+                            break
+            except TimeoutError:
+                timeouts.append(rel)
+                continue
+            matches.extend(file_matches[:remaining])
+            truncated_lines = truncated_lines or file_truncated
+            if len(file_matches) > remaining:
+                result_limit = True
                 break
 
-        return ToolResult(call_id=call_id, output=scan.format_results(matches, "No matches found for query"))
+        notices = []
+        if scan.truncated:
+            notices.append(f"[Scan truncated at {MAX_SCAN_ITEMS} entries. Results may be incomplete.]")
+        if result_limit:
+            notices.append(f"[Results truncated at {max_results} matches. Results may be incomplete.]")
+        if timeouts:
+            examples = ", ".join(timeouts[:10]) + (", ..." if len(timeouts) > 10 else "")
+            notices.append(f"[Regex timed out; skipped {len(timeouts)} file(s): {examples}. Results may be incomplete.]")
+        if not matches:
+            matches = ["No matches found for query in scanned entries." if scan.truncated or timeouts
+                       else "No matches found for query."]
+        text = "\n".join([*notices, *matches])
+        output = bounded_output(text)
+        incomplete = scan.truncated or result_limit or bool(timeouts) or truncated_lines or output != text
+        return ToolResult(call_id=call_id, output=output,
+                          metadata={"truncated": True} if incomplete else {})
 
 
 class DeleteFileTool(BaseFSTool):

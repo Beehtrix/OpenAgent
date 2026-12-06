@@ -129,6 +129,22 @@ flowchart TD
 
 ---
 
+`grep_search` searches literal text by default. Set `regex: true` for regular
+expressions, with `case_sensitive: false` for case-insensitive matching. Optional
+`include` and `exclude` arrays accept file globs relative to the workspace root;
+for example, `include: ["**/*.py"]` and `exclude: ["tests/**"]`. These paths stay
+workspace-relative even when `path` selects a subdirectory or a single file.
+`max_results` controls matching lines (1–5000, default 500), with the existing
+`path:line: text` output format.
+
+Regex matching uses the `regex` engine with a 50 ms budget per file. A timed-out
+file contributes no matches; the result identifies skipped files and continues
+with other files. File filters avoid reading excluded files; subtree exclusions
+such as `tests/**` also prune those directories before traversal. The existing
+10,000-entry traversal limit still counts all visited entries. Scan limits,
+result limits, line excerpts, and the 100 KB UTF-8 output cap report incomplete
+results instead of silently hiding them.
+
 ## 📦 Installation
 
 ### Prerequisites
