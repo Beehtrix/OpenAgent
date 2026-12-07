@@ -147,24 +147,25 @@ class AnthropicProvider(ChatProvider):
         system = "\n\n".join(m.text for m in request.messages if m.role == "system" and m.text)
 
         wire: list[dict[str, Any]] = []
-        index = 0
-        msgs = [m for m in request.messages if m.role != "system"]
-        while index < len(msgs):
-            msg = msgs[index]
+
+        def append_turn(role: str, blocks: Sequence[dict[str, Any]]) -> None:
+            if wire and wire[-1]["role"] == role:
+                wire[-1]["content"].extend(blocks)
+            else:
+                # The original block list may belong to a saved assistant message.
+                wire.append({"role": role, "content": list(blocks)})
+
+        for msg in request.messages:
+            if msg.role == "system":
+                continue
 
             if msg.role == "tool":
-                batch: list[dict[str, Any]] = []
-                while index < len(msgs) and msgs[index].role == "tool":
-                    batch.extend(self._render_tool_results([msgs[index]]))
-                    index += 1
-                if batch:
-                    wire.append({"role": "user", "content": batch})
+                append_turn("user", self._render_tool_results([msg]))
                 continue
 
             role = "assistant" if msg.role == "assistant" else "user"
             if role == "assistant" and msg.metadata.get("anthropic_content"):
-                wire.append({"role": role, "content": msg.metadata["anthropic_content"]})
-                index += 1
+                append_turn(role, msg.metadata["anthropic_content"])
                 continue
             content = self._render_content(msg)
             for call in msg.tool_calls:
@@ -177,8 +178,7 @@ class AnthropicProvider(ChatProvider):
                     }
                 )
             if content:
-                wire.append({"role": role, "content": content})
-            index += 1
+                append_turn(role, content)
 
         payload: dict[str, Any] = {
             "model": request.model,

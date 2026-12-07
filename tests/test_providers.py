@@ -12,6 +12,7 @@ from unittest.mock import AsyncMock
 import httpx
 import pytest
 
+from openagent.context.compactor import Compactor
 from openagent.core.events import (
     DoneEvent,
     StartEvent,
@@ -32,6 +33,7 @@ from openagent.core.types import (
     ChatRequest,
     FinishReason,
     Message,
+    ToolCall,
     ToolParam,
     ToolProtocol,
     ToolSpec,
@@ -187,6 +189,68 @@ async def test_openai_compat_provider_streaming(monkeypatch: pytest.MonkeyPatch)
     assert done.message.tool_calls[0].name == "read_file"
     assert done.message.tool_calls[0].arguments == {"path": "a.txt"}
     assert mock_resp.is_closed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("keep_recent_groups", [1, 2, 3])
+async def test_anthropic_merges_compacted_summary_with_next_user_turn(keep_recent_groups: int) -> None:
+    messages = [
+        Message.system("System rules"),
+        Message.user("First request"),
+        Message.assistant("b" * 3000),
+        Message.user("Current request"),
+    ]
+    compacted = Compactor(keep_recent_groups=keep_recent_groups).compact_heuristic(messages, 500)
+    assert [message.role for message in compacted] == ["system", "user", "user"]
+
+    provider = AnthropicProvider("test")
+    try:
+        payload = provider.build_payload(ChatRequest(model="test", messages=compacted))
+    finally:
+        await provider.close()
+
+    assert payload["system"] == "System rules"
+    assert payload["messages"] == [{"role": "user", "content": [
+        {"type": "text", "text": compacted[1].text},
+        {"type": "text", "text": "Current request"},
+    ]}]
+
+
+@pytest.mark.asyncio
+async def test_anthropic_merges_roles_without_modifying_native_blocks() -> None:
+    explanation = Message.assistant()
+    explanation.metadata["anthropic_content"] = [
+        {"type": "thinking", "thinking": "Plan", "signature": "signed"},
+        {"type": "text", "text": "Checking"},
+    ]
+    request = ChatRequest(model="test", messages=[
+        Message.user("Check state"),
+        explanation,
+        Message.assistant(tool_calls=[ToolCall(name="read_file", arguments={}, id="read")]),
+        Message.tool_result("read", "read_file", "Ready"),
+        Message.user("Continue"),
+    ])
+    provider = AnthropicProvider("test")
+    try:
+        payload = provider.build_payload(request)
+        assert provider.build_payload(request) == payload
+    finally:
+        await provider.close()
+
+    wire = payload["messages"]
+    assert [message["role"] for message in wire] == ["user", "assistant", "user"]
+    assert explanation.metadata["anthropic_content"] == [
+        {"type": "thinking", "thinking": "Plan", "signature": "signed"},
+        {"type": "text", "text": "Checking"},
+    ]
+    assert wire[1]["content"] == [
+        *explanation.metadata["anthropic_content"],
+        {"type": "tool_use", "id": "read", "name": "read_file", "input": {}},
+    ]
+    assert wire[2]["content"] == [
+        {"type": "tool_result", "tool_use_id": "read", "content": "Ready"},
+        {"type": "text", "text": "Continue"},
+    ]
 
 
 @pytest.mark.asyncio
