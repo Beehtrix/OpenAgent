@@ -5,7 +5,7 @@ import pytest
 
 from openagent.core.events import DoneEvent, ErrorEvent, UsageEvent
 from openagent.core.provider import ProviderError
-from openagent.core.types import ChatRequest, ImagePart, Message
+from openagent.core.types import ChatRequest, ImagePart, Message, ThinkingBudget
 from openagent.providers.anthropic import AnthropicProvider
 from openagent.providers.custom import CustomJsonPathProvider
 from openagent.providers.gemini import GeminiProvider
@@ -66,6 +66,23 @@ async def test_openai_preserves_url_and_inline_image_payloads(data, url, expecte
         {"type": "image_url", "image_url": {"url": expected}},
         {"type": "text", "text": "Look at this"},
     ]
+
+
+@pytest.mark.asyncio
+async def test_anthropic_invalid_thinking_budget_yields_terminal_error():
+    def handler(_request):
+        pytest.fail("An invalid payload must not reach HTTP transport")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        provider = AnthropicProvider("test", client=client)
+        chat_request = request(max_tokens=512, thinking=ThinkingBudget(enabled=True))
+        result = [event async for event in provider.stream(chat_request)]
+
+    assert len(result) == 1
+    assert isinstance(result[0], ErrorEvent)
+    assert isinstance(result[0].error, ValueError)
+    assert "max_tokens greater than 1024" in str(result[0].error)
+    assert not result[0].retryable
 
 
 @pytest.mark.asyncio

@@ -244,12 +244,11 @@ class AnthropicProvider(ChatProvider):
     # -- streaming ---------------------------------------------------------- #
 
     async def stream(self, request: ChatRequest) -> AsyncIterator[StreamEvent]:
-        payload = self.build_payload(request)
-        payload["stream"] = True
-
         try:
+            payload = self.build_payload(request)
+            payload["stream"] = True
             response = await self._transport.stream_post("/v1/messages", payload)
-        except ProviderError as exc:
+        except (ProviderError, ValueError) as exc:
             yield ErrorEvent(error=exc)
             return
 

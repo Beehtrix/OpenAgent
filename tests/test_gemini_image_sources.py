@@ -3,6 +3,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from openagent.core.events import ErrorEvent
 from openagent.core.provider import ProviderError
 from openagent.core.types import ChatRequest, ImagePart, Message
 from openagent.providers.gemini import GeminiProvider
@@ -17,9 +18,13 @@ async def test_url_image_rejected_before_transport(text):
     request = ChatRequest(model='fixture', messages=[Message.user(text, images=[
         ImagePart(url='https://example.test/image.png')])])
     try:
-        with pytest.raises(ProviderError, match=r'(?i)image.*(URL|base64)'):
-            _ = [event async for event in provider.stream(request)]
+        events = [event async for event in provider.stream(request)]
         provider.transport.stream_post.assert_not_awaited()
+        assert len(events) == 1
+        assert isinstance(events[0], ErrorEvent)
+        assert isinstance(events[0].error, ProviderError)
+        assert 'inline base64' in str(events[0].error)
+        assert not events[0].retryable
     finally:
         await provider.close()
 

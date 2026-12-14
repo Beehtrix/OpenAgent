@@ -213,15 +213,15 @@ class GeminiProvider(ChatProvider):
     # -- streaming ---------------------------------------------------------- #
 
     async def stream(self, request: ChatRequest) -> AsyncIterator[StreamEvent]:
-        payload = self.build_payload(request)
         model_name = self.model
         model_path = model_name if model_name.startswith("models/") else f"models/{model_name}"
 
         url = f"/{model_path}:streamGenerateContent?alt=sse"
 
         try:
+            payload = self.build_payload(request)
             response = await self._transport.stream_post(url, payload)
-        except ProviderError as exc:
+        except (ProviderError, ValueError) as exc:
             yield ErrorEvent(error=exc)
             return
 
