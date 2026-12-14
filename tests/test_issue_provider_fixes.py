@@ -5,7 +5,7 @@ import pytest
 
 from openagent.core.events import DoneEvent, ErrorEvent, UsageEvent
 from openagent.core.provider import ProviderError
-from openagent.core.types import ChatRequest, Message
+from openagent.core.types import ChatRequest, ImagePart, Message
 from openagent.providers.anthropic import AnthropicProvider
 from openagent.providers.custom import CustomJsonPathProvider
 from openagent.providers.gemini import GeminiProvider
@@ -28,6 +28,44 @@ async def events(cls, chunks, **kwargs):
     ) as client:
         provider = cls(model="test", client=client, **kwargs)
         return [event async for event in provider.stream(request())]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("data,url", [(None, None), ("", "")])
+async def test_openai_rejects_empty_image_before_http_request(data, url):
+    def handler(_request):
+        pytest.fail("An empty image must not reach HTTP transport")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        provider = OpenAICompatProvider("https://example.test/v1", "test", client=client)
+        chat_request = ChatRequest(model="test", messages=[
+            Message.user("Look at this", images=[ImagePart(data=data, url=url)]),
+        ])
+        result = [event async for event in provider.stream(chat_request)]
+
+    assert len(result) == 1
+    assert isinstance(result[0], ErrorEvent)
+    assert isinstance(result[0].error, ProviderError)
+    assert "Image input requires a URL or inline base64 data" in str(result[0].error)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("data,url,expected", [
+    (None, "https://example.test/image.png", "https://example.test/image.png"),
+    ("YWJj", None, "data:image/png;base64,YWJj"),
+])
+async def test_openai_preserves_url_and_inline_image_payloads(data, url, expected):
+    async with httpx.AsyncClient() as client:
+        provider = OpenAICompatProvider("https://example.test/v1", "test", client=client)
+        chat_request = ChatRequest(model="test", messages=[
+            Message.user("Look at this", images=[ImagePart(data=data, url=url)]),
+        ])
+        payload = provider.build_payload(chat_request, stream=True)
+
+    assert payload["messages"][0]["content"] == [
+        {"type": "image_url", "image_url": {"url": expected}},
+        {"type": "text", "text": "Look at this"},
+    ]
 
 
 @pytest.mark.asyncio

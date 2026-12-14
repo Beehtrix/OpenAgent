@@ -227,6 +227,10 @@ class OpenAICompatProvider(ChatProvider):
         for part in msg.content:
             match part:
                 case ImagePart(data=d, mime_type=m, url=u):
+                    if not u and not d:
+                        raise ProviderError(
+                            "Image input requires a URL or inline base64 data", provider=self.name
+                        )
                     url = u or f"data:{m};base64,{d}"
                     parts.append({"type": "image_url", "image_url": {"url": url}})
                 case TextPart(text=t):
