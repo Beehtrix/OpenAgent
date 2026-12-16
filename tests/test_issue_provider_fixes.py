@@ -3,7 +3,7 @@ import json
 import httpx
 import pytest
 
-from openagent.core.events import DoneEvent, ErrorEvent, UsageEvent
+from openagent.core.events import DoneEvent, ErrorEvent, StartEvent, UsageEvent
 from openagent.core.provider import ProviderError
 from openagent.core.types import ChatRequest, ImagePart, Message, ThinkingBudget
 from openagent.providers.anthropic import AnthropicProvider
@@ -145,6 +145,30 @@ async def test_openai_alternative_tool_indexes_are_isolated():
     done = next(e for e in result if isinstance(e, DoneEvent))
     assert done.message.text == done.message.reasoning == "A"
     assert [(c.name, c.id) for c in done.message.tool_calls] == [("A", "A")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("request_model,expected_model,expected_resource", [
+    ("override", "override", "models/override"),
+    ("models/override", "models/override", "models/override"),
+    ("", "default", "models/default"),
+])
+async def test_gemini_uses_requested_model_for_stream(request_model, expected_model, expected_resource):
+    def handler(http_request):
+        assert http_request.url.path == f"/v1beta/{expected_resource}:streamGenerateContent"
+        assert http_request.url.params["alt"] == "sse"
+        return httpx.Response(200, headers={"content-type": "text/event-stream"},
+                              text='data: {"candidates":[{"finishReason":"STOP"}]}\n\n')
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        provider = GeminiProvider("default", client=client)
+        chat_request = ChatRequest(model=request_model, messages=[Message.user("hi")])
+        result = [event async for event in provider.stream(chat_request)]
+
+    assert isinstance(result[0], StartEvent)
+    assert result[0].model == expected_model
+    assert isinstance(result[-1], DoneEvent)
+    assert provider.model == "default"
 
 
 @pytest.mark.asyncio

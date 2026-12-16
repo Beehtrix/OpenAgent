@@ -213,7 +213,7 @@ class GeminiProvider(ChatProvider):
     # -- streaming ---------------------------------------------------------- #
 
     async def stream(self, request: ChatRequest) -> AsyncIterator[StreamEvent]:
-        model_name = self.model
+        model_name = request.model or self.model
         model_path = model_name if model_name.startswith("models/") else f"models/{model_name}"
 
         url = f"/{model_path}:streamGenerateContent?alt=sse"
@@ -226,7 +226,7 @@ class GeminiProvider(ChatProvider):
             return
 
         try:
-            yield StartEvent(model=request.model, provider=self.name)
+            yield StartEvent(model=model_name, provider=self.name)
 
             text_parts: list[str] = []
             reasoning_parts: list[str] = []
