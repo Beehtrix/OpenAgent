@@ -469,10 +469,12 @@ class SessionStore:
             else:
                 count += 1
 
+        row_index = 0
         with path.open(encoding="utf-8", errors="replace") as source:
             for lineno, line in enumerate(source, 1):
                 if not line.strip():
                     continue
+                row_index += 1
                 try:
                     row = None
                     row = json.loads(line)
@@ -485,7 +487,7 @@ class SessionStore:
                             accept(item)
                         meta = batch_meta
                     elif row.get("type") == "metadata" or "session_id" in row:
-                        if lineno != 1:
+                        if row_index != 1:
                             raise ValueError("unexpected metadata row")
                         meta = SessionMetadata.from_dict(row)
                     else:

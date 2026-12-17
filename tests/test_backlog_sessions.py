@@ -279,6 +279,22 @@ def test_portable_signed_multimodal_tool_payloads(tmp_path):
     assert extra.content[-1].structured_data == {"nested": [1]}
 
 
+def test_metadata_scan_accepts_leading_blank_lines(tmp_path):
+    store = SessionStore(tmp_path)
+    sid = store.create_session(model="gpt-4o", title="Saved session")
+    store.save_messages(sid, [Message.user("hello"), Message.assistant("hi")])
+    path = tmp_path / f"{sid}.jsonl"
+    path.write_text("\n  \t\n" + path.read_text(encoding="utf-8"), encoding="utf-8")
+
+    stored = SessionStore(tmp_path)
+    history_metadata, messages = stored.load_session(sid)
+    assert len(messages) == 2
+    assert history_metadata.title == "Saved session"
+    assert stored.load_metadata(sid) == history_metadata
+    assert stored.list_sessions() == [history_metadata]
+    assert stored.list_sessions(read_only=True) == [history_metadata]
+
+
 def test_metadata_scan_latest_batch_and_corruption(tmp_path):
     store = SessionStore(tmp_path)
     sid = store.create_session(model="old")
