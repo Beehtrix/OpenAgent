@@ -167,9 +167,11 @@ class HttpTransport:
                     await asyncio.sleep(min(error.retry_after, 60.0))
                     continue
 
+            if attempt == self.max_retries:
+                break
             await asyncio.sleep(_backoff(attempt))
 
-        assert last_error is not None  # loop always assigns before sleeping
+        assert last_error is not None
         raise last_error
 
     async def stream_post(

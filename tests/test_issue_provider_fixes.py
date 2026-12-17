@@ -1,4 +1,6 @@
 import json
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -13,6 +15,7 @@ from openagent.providers.ollama import OllamaProvider
 from openagent.providers.openai_compat import OpenAICompatProvider
 from openagent.runner import AgentRunner
 from openagent.session.store import SessionStore
+from openagent.utils import http as transport_http
 
 
 def request(**kwargs):
@@ -28,6 +31,31 @@ async def events(cls, chunks, **kwargs):
     ) as client:
         provider = cls(model="test", client=client, **kwargs)
         return [event async for event in provider.stream(request())]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure_type", [httpx.ReadTimeout, httpx.ConnectError])
+@pytest.mark.parametrize("max_retries", [0, 2])
+async def test_post_json_only_backs_off_before_another_attempt(monkeypatch, failure_type, max_retries):
+    sleep = AsyncMock()
+    monkeypatch.setattr(transport_http, "asyncio", SimpleNamespace(sleep=sleep))
+    attempts = 0
+
+    def handler(http_request):
+        nonlocal attempts
+        attempts += 1
+        raise failure_type(f"attempt {attempts}", request=http_request)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        transport = transport_http.HttpTransport(
+            "https://example.test", provider="fixture", max_retries=max_retries, client=client,
+        )
+        with pytest.raises(ProviderError, match=f"attempt {max_retries + 1}$") as error:
+            await transport.post_json("/generate", {})
+
+    assert attempts == max_retries + 1
+    assert sleep.await_count == max_retries
+    assert error.value.retryable
 
 
 @pytest.mark.asyncio
