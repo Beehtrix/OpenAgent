@@ -483,3 +483,19 @@ async def test_compactor_iterative_compaction_preserves_previous_summary() -> No
     summary_msg = compacted[1]
     assert "Initial phase completed" in summary_msg.text
     assert "Phase 2: Add API endpoints" in summary_msg.text
+
+
+def test_compactor_summarizes_older_user_groups_when_budget_tight() -> None:
+    """Only the active user group stays pinned; earlier user groups can be summarized."""
+    compactor = Compactor(keep_recent_groups=2)
+    messages = [
+        Message.system("sys"),
+        Message.user("old " * 200),
+        Message.user("recent " * 200),
+        Message.user("active short"),
+    ]
+    compacted = compactor.compact_heuristic(messages, max_tokens=100)
+    assert [message.role for message in compacted] == ["system", "user", "user"]
+    assert compacted[1].metadata.get("is_summary") is True
+    assert "old old" in compacted[1].text
+    assert compacted[-1].text == "active short"

@@ -228,11 +228,23 @@ class Compactor:
         groups = MessageManager.get_atomic_groups(recent)
         reserve = min(800, max(12, max_tokens // 4))
         system_tokens = est.estimate_message(system) if system else 0
+        pinned = {len(groups) - 1}
+        active_user = next(
+            (
+                i
+                for i in range(len(groups) - 1, -1, -1)
+                if groups[i][0].role == "user" and not groups[i][0].metadata.get("is_summary")
+            ),
+            None,
+        )
+        if active_user is not None:
+            pinned.add(active_user)
         while system_tokens + est.estimate_messages(recent) + reserve > max_tokens:
-            removable = next((i for i, group in enumerate(groups[:-1]) if group[0].role != "user"), None)
+            removable = next((i for i in range(len(groups) - 1) if i not in pinned), None)
             if removable is None:
                 break
             older.extend(groups.pop(removable))
+            pinned = {i if i < removable else i - 1 for i in pinned if i != removable}
             recent = [message for group in groups for message in group]
         if system_tokens + est.estimate_messages(recent) + 12 > max_tokens:
             raise ValueError("Context budget cannot fit the active request, newest atomic group and summary.")
